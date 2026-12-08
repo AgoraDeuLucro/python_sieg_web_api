@@ -4,7 +4,7 @@ with open("README.md", "r") as arq:
     readme = arq.read()
 
 setup(name='py_sieg_web',
-    version='0.0.3',
+    version='0.0.4',
     license='MIT License',
     author='Yuri Gomes',
     long_description=readme,
