@@ -1,6 +1,7 @@
 import io
 import sys
 from datetime import date, datetime
+from urllib.parse import urljoin
 
 import openpyxl
 import requests
@@ -17,14 +18,24 @@ def _raise_sieg_error(message: str) -> None:
 
 
 class auth:
-    """Autenticação na plataforma web do Sieg via cookie COFRE.AUTH."""
+    """Autenticação na plataforma web do Sieg (login OIDC/Keycloak em login.sieg.com)."""
 
     _HUB_LOGIN_URL = "https://hub.sieg.com/"
-    _AUTH_URL = "https://auth.sieg.com/"
-    _COOKIE_NAME = "COFRE.AUTH"
+    _HUB_PROBE_URL = "https://hub.sieg.com/Handler/HubInfo.ashx"
+    _LOGIN_FORM_ID = "kc-form-login"
+    _SESSAO_EXPIRADA = "Sessão expirada"
     _DEFAULT_HEADERS = {
         "accept-language": "pt-BR,pt;q=0.7",
     }
+    # Timeout (segundos) aplicado a todas as requisições. Pode ser alterado na
+    # classe (auth._TIMEOUT = 60) ou na instância (obj._TIMEOUT = 60).
+    _TIMEOUT = 40
+
+    # Obsoletos: o login antigo (ASP.NET WebForms em auth.sieg.com + cookie
+    # COFRE.AUTH) foi substituído pelo Keycloak. Mantidos só por compatibilidade
+    # com quem referenciava os nomes; não são mais usados pela lib.
+    _AUTH_URL = "https://auth.sieg.com/"
+    _COOKIE_NAME = "COFRE.AUTH"
 
     def __init__(self, email: str, password: str):
         self.email = email
@@ -32,90 +43,126 @@ class auth:
         self._session = requests.Session()
         self._auth_cookie: str | None = None
 
-    def _obter_campos_login(self) -> dict:
-        """GET hub.sieg.com/, extrai os campos hidden do formulário de login."""
+    def _obter_formulario_login(self) -> tuple[str, dict]:
+        """GET hub.sieg.com/ (segue os redirects até o Keycloak) e extrai o
+        formulário de login: URL de ação e campos hidden. Buscar a cada login,
+        pois a action traz session_code/tab_id de curta duração."""
         try:
             response = self._session.get(
                 self._HUB_LOGIN_URL,
                 headers=self._DEFAULT_HEADERS,
+                timeout=self._TIMEOUT,
             )
             response.raise_for_status()
         except requests.RequestException:
             _raise_sieg_error("Não foi possível acessar a página de login do Sieg.")
 
         soup = BeautifulSoup(response.text, "html.parser")
-        fields = {}
-        for name in ("__VIEWSTATE", "__VIEWSTATEGENERATOR", "__EVENTVALIDATION"):
-            field = soup.find("input", {"name": name})
-            if field is None or not field.get("value"):
-                _raise_sieg_error("Não foi possível acessar a página de login do Sieg.")
-            fields[name] = field["value"]
+        form = soup.find("form", {"id": self._LOGIN_FORM_ID})
+        if form is None or not form.get("action"):
+            _raise_sieg_error(
+                "Formulário de login do Sieg não encontrado; a página de login pode ter mudado."
+            )
 
-        return fields
+        action = urljoin(response.url, form["action"])
+        hidden = {
+            campo["name"]: campo.get("value", "")
+            for campo in form.find_all("input", {"type": "hidden"})
+            if campo.get("name")
+        }
+        return action, hidden
+
+    @classmethod
+    def _sessao_expirada(cls, response) -> bool:
+        """O Sieg responde HTTP 200 + JSON {"Success": false, "Message": "Sessão expirada..."}."""
+        if "json" not in response.headers.get("content-type", "").lower():
+            return False
+        try:
+            corpo = response.json()
+        except ValueError:
+            return False
+        if not isinstance(corpo, dict):
+            return False
+        mensagem = str(corpo.get("Message") or "")
+        return corpo.get("Success") is False and cls._SESSAO_EXPIRADA in mensagem
+
+    def _sessao_valida(self) -> bool:
+        """Consulta o HubInfo.ashx para confirmar que a sessão está autenticada."""
+        try:
+            response = self._session.get(
+                self._HUB_PROBE_URL,
+                params={"action": "exportXmlDownloadExcel"},
+                headers=self._DEFAULT_HEADERS,
+                timeout=self._TIMEOUT,
+            )
+        except requests.RequestException:
+            return False
+        if response.status_code in (401, 403) or self._sessao_expirada(response):
+            return False
+        # Sem sessão o fluxo cairia de volta no formulário de login do Keycloak.
+        if self._LOGIN_FORM_ID in response.text and "html" in response.headers.get("content-type", ""):
+            return False
+        # Sem parâmetros completos o handler pode devolver erro de negócio; isso
+        # não significa falta de sessão, então só rejeitamos os casos acima.
+        return response.status_code < 500
 
     def _autenticar(self) -> None:
-        """Obtém os campos hidden e faz login em auth.sieg.com/."""
-        campos = self._obter_campos_login()
-        data = {
-            **campos,
-            "txtEmail": self.email,
-            "txtPassword": self.password,
-            "btnSubmit": "Entrar",
-        }
+        """Obtém o formulário do Keycloak e faz o login (POST username/password)."""
+        self._session.cookies.clear()
+        action, hidden = self._obter_formulario_login()
+        data = {**hidden, "username": self.email, "password": self.password}
 
         try:
             response = self._session.post(
-                self._AUTH_URL,
+                action,
                 data=data,
-                headers={
-                    **self._DEFAULT_HEADERS,
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
+                headers=self._DEFAULT_HEADERS,
+                timeout=self._TIMEOUT,
+                allow_redirects=True,
             )
-            response.raise_for_status()
         except requests.RequestException:
-            _raise_sieg_error("Falha na autenticação. Verifique email e senha.")
+            _raise_sieg_error("Falha na autenticação: erro de rede ao enviar o login ao Sieg.")
 
-        self._auth_cookie = (
-            response.cookies.get(self._COOKIE_NAME)
-            or self._session.cookies.get(self._COOKIE_NAME)
-        )
-        if not self._auth_cookie:
-            _raise_sieg_error("Falha na autenticação. Verifique email e senha.")
+        # Credencial inválida: o Keycloak devolve o mesmo formulário de login.
+        if self._LOGIN_FORM_ID in response.text:
+            _raise_sieg_error("Falha na autenticação. Email ou senha inválidos.")
 
-        self._session.cookies.set(
-            self._COOKIE_NAME,
-            self._auth_cookie,
-            domain="hub.sieg.com",
-        )
+        if not self._sessao_valida():
+            _raise_sieg_error("Login enviado, mas a sessão do Sieg Hub não foi estabelecida.")
+
+        self._auth_cookie = "ok"
 
     def _garantir_autenticado(self) -> None:
-        """Autentica apenas quando o cookie ainda não estiver disponível."""
+        """Autentica apenas quando ainda não houver sessão válida."""
         if self._auth_cookie is None:
             self._autenticar()
 
     def request(self, method: str, url: str, params=None, **kwargs):
-        """Executa requisição autenticada com retry de autenticação (1x)."""
+        """Executa requisição autenticada; se a sessão cair, refaz o login (1x) e repete."""
         self._garantir_autenticado()
 
-        response = None
+        headers = {**self._DEFAULT_HEADERS, **kwargs.pop("headers", {})}
+        kwargs.setdefault("timeout", self._TIMEOUT)
+
         for tentativa in range(2):
-            response = self._session.request(
-                method,
-                url,
-                params=params,
-                headers={**self._DEFAULT_HEADERS, **kwargs.pop("headers", {})},
-                **kwargs,
-            )
-            if response.ok:
+            try:
+                response = self._session.request(
+                    method,
+                    url,
+                    params=params,
+                    headers=headers,
+                    **kwargs,
+                )
+            except requests.RequestException:
+                _raise_sieg_error("Erro de rede na requisição ao Sieg Web.")
+
+            if response.ok and not self._sessao_expirada(response):
                 return response
 
             if tentativa == 0:
                 self._auth_cookie = None
                 self._autenticar()
                 continue
-
-            _raise_sieg_error("Erro na requisição ao Sieg Web.")
 
         _raise_sieg_error("Erro na requisição ao Sieg Web.")
 
