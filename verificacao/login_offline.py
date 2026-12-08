@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from fixtures_login import (  # noqa: E402
     EXPIRADA_JSON, LEGADO_HTML, LOGIN_HTML, LOGIN_HTML_RELATIVO, LOGIN_URL,
+    NENHUMA_ACAO_JSON,
 )
 from py_sieg_web.wrapper import SiegWebError, auth, hub  # noqa: E402
 
@@ -63,7 +64,7 @@ class AutenticarTest(unittest.TestCase):
     def test_login_ok(self):
         with mock.patch.object(self.a._session, "get", side_effect=[
             resp(LOGIN_HTML, url=LOGIN_URL),          # formulário
-            json_resp('{"Success":true,"Message":""}'),  # sonda da sessão
+            json_resp(NENHUMA_ACAO_JSON),  # sonda da sessão (autenticado)
         ]), mock.patch.object(self.a._session, "post", return_value=resp("<html>ok</html>")) as p:
             self.a._autenticar()
         self.assertIsNotNone(self.a._auth_cookie)
@@ -89,6 +90,55 @@ class AutenticarTest(unittest.TestCase):
             with self.assertRaises(SiegWebError) as cm:
                 self.a._autenticar()
         self.assertIn("sessão", str(cm.exception))
+
+
+class SondaSessaoTest(unittest.TestCase):
+    def setUp(self):
+        self.a = auth("user@example.com", "senha-ficticia")
+
+    def test_sem_action_e_timeout_proprio(self):
+        with mock.patch.object(self.a._session, "get", return_value=json_resp(NENHUMA_ACAO_JSON)) as g:
+            self.assertTrue(self.a._sessao_valida())
+        self.assertNotIn("params", g.call_args.kwargs)
+        self.assertEqual(g.call_args.kwargs["timeout"], auth._PROBE_TIMEOUT)
+        self.assertLess(auth._PROBE_TIMEOUT, auth._TIMEOUT)
+
+    def test_probe_timeout_configuravel(self):
+        self.a._PROBE_TIMEOUT = 3
+        with mock.patch.object(self.a._session, "get", return_value=json_resp(NENHUMA_ACAO_JSON)) as g:
+            self.a._sessao_valida()
+        self.assertEqual(g.call_args.kwargs["timeout"], 3)
+
+    def test_sessao_expirada_e_falsa(self):
+        with mock.patch.object(self.a._session, "get", return_value=json_resp(EXPIRADA_JSON)):
+            self.assertFalse(self.a._sessao_valida())
+
+    def test_form_keycloak_e_falso(self):
+        with mock.patch.object(self.a._session, "get", return_value=resp(LOGIN_HTML, url=LOGIN_URL)):
+            self.assertFalse(self.a._sessao_valida())
+
+    def test_erro_500_e_falso(self):
+        with mock.patch.object(self.a._session, "get", return_value=resp("erro", status=500)):
+            self.assertFalse(self.a._sessao_valida())
+
+    def test_timeout_e_inconclusivo_com_warning(self):
+        with mock.patch.object(self.a._session, "get", side_effect=requests.ReadTimeout()):
+            with self.assertLogs("py_sieg_web.wrapper", level="WARNING") as logs:
+                self.assertTrue(self.a._sessao_valida())
+        self.assertIn("inconclusiva", logs.output[0])
+
+    def test_erro_de_rede_e_inconclusivo(self):
+        with mock.patch.object(self.a._session, "get", side_effect=requests.ConnectionError()):
+            with self.assertLogs("py_sieg_web.wrapper", level="WARNING"):
+                self.assertTrue(self.a._sessao_valida())
+
+    def test_login_segue_quando_sonda_estoura_timeout(self):
+        with mock.patch.object(self.a._session, "get", side_effect=[
+            resp(LOGIN_HTML, url=LOGIN_URL), requests.ReadTimeout(),
+        ]), mock.patch.object(self.a._session, "post", return_value=resp("<html>ok</html>")):
+            with self.assertLogs("py_sieg_web.wrapper", level="WARNING"):
+                self.a._autenticar()
+        self.assertIsNotNone(self.a._auth_cookie)
 
 
 class RequestTest(unittest.TestCase):

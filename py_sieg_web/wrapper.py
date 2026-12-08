@@ -1,4 +1,5 @@
 import io
+import logging
 import sys
 from datetime import date, datetime
 from urllib.parse import urljoin
@@ -6,6 +7,8 @@ from urllib.parse import urljoin
 import openpyxl
 import requests
 from bs4 import BeautifulSoup
+
+logger = logging.getLogger(__name__)
 
 
 class SiegWebError(Exception):
@@ -30,6 +33,9 @@ class auth:
     # Timeout (segundos) aplicado a todas as requisições. Pode ser alterado na
     # classe (auth._TIMEOUT = 60) ou na instância (obj._TIMEOUT = 60).
     _TIMEOUT = 40
+    # Timeout (segundos) só da sonda de sessão (HubInfo.ashx sem action), que
+    # responde em milissegundos; configurável como o _TIMEOUT.
+    _PROBE_TIMEOUT = 15
 
     # Obsoletos: o login antigo (ASP.NET WebForms em auth.sieg.com + cookie
     # COFRE.AUTH) foi substituído pelo Keycloak. Mantidos só por compatibilidade
@@ -87,23 +93,31 @@ class auth:
         return corpo.get("Success") is False and cls._SESSAO_EXPIRADA in mensagem
 
     def _sessao_valida(self) -> bool:
-        """Consulta o HubInfo.ashx para confirmar que a sessão está autenticada."""
+        """Consulta o HubInfo.ashx sem action para confirmar a sessão.
+
+        - "Sessão expirada" (anônimo) ou formulário do Keycloak: False.
+        - Resposta de negócio < 500 (ex.: autenticado responde
+          {"Success": false, "Message": "Nenhuma ação válida foi definida."}): True.
+        - Timeout/erro de rede: inconclusivo; não derruba o login (retorna True)
+          e o request() detecta "Sessão expirada" depois, refazendo o login.
+        """
         try:
             response = self._session.get(
                 self._HUB_PROBE_URL,
-                params={"action": "exportXmlDownloadExcel"},
                 headers=self._DEFAULT_HEADERS,
-                timeout=self._TIMEOUT,
+                timeout=self._PROBE_TIMEOUT,
             )
-        except requests.RequestException:
-            return False
+        except requests.RequestException as erro:
+            logger.warning(
+                "Sonda de sessão do Sieg Hub inconclusiva (%s); seguindo com o login.",
+                type(erro).__name__,
+            )
+            return True
         if response.status_code in (401, 403) or self._sessao_expirada(response):
             return False
         # Sem sessão o fluxo cairia de volta no formulário de login do Keycloak.
         if self._LOGIN_FORM_ID in response.text and "html" in response.headers.get("content-type", ""):
             return False
-        # Sem parâmetros completos o handler pode devolver erro de negócio; isso
-        # não significa falta de sessão, então só rejeitamos os casos acima.
         return response.status_code < 500
 
     def _autenticar(self) -> None:

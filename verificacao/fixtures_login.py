@@ -25,3 +25,5 @@ LEGADO_HTML = (
 )
 
 EXPIRADA_JSON = '{"Success":false,"Message":"Sessão expirada. Faça login novamente."}'
+
+NENHUMA_ACAO_JSON = '{"Success":false,"Message":"Nenhuma ação válida foi definida."}'
